@@ -1,3 +1,4 @@
 openpyxl>=3.1.0
 pyxlsb>=1.0.10
+tkinterdnd2>=0.3.0
 pyinstaller>=6.0.0

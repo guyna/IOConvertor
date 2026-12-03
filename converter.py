@@ -36,7 +36,10 @@ S1_OS = ("windows", "linux", "osx")
 S1_SCOPE = "site"
 S1_SCOPE_PATH = "Global"  # default; overridable from the UI
 S1_SOURCE = "user"
+S1_MAX_DATA_ROWS = 999  # S1 import limit; next row starts a new file
 CS_PLATFORMS = "windows,mac,linux"
+# Junk labels sometimes present in TITAN / Excel exports — never write to R7
+R7_SKIP_VALUES = frozenset({"indicators", "indicator", "value", "values", "ioc", "iocs"})
 
 SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 SHA1_RE = re.compile(r"^[a-fA-F0-9]{40}$")
@@ -46,6 +49,31 @@ IPV4_RE = re.compile(
 )
 
 SUPPORTED_SUFFIXES = {".csv", ".xlsx", ".xlsb"}
+
+
+def collect_titan_paths(paths: List[Path]) -> List[Path]:
+    """Expand folders; keep only supported TITAN file types (csv / xlsx / xlsb)."""
+    found: List[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        try:
+            p = raw.expanduser().resolve()
+        except OSError:
+            continue
+        if p in seen:
+            continue
+        if p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if not child.is_file() or child.suffix.lower() not in SUPPORTED_SUFFIXES:
+                    continue
+                rp = child.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(rp)
+        elif p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES:
+            seen.add(p)
+            found.append(p)
+    return found
 
 
 def add_months(d: date, months: int = 3) -> date:
@@ -286,7 +314,21 @@ class ConvertResult:
         self.files_ok = 0
         self.files_fail: List[str] = []
         self.skipped = 0
+        self.skip_reasons: "OrderedDict[str, int]" = OrderedDict()
         self.warnings: List[str] = []
+
+    def skip(self, reason: str) -> None:
+        self.skipped += 1
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+
+    def skip_summary(self, limit: int = 8) -> List[str]:
+        """Human-readable skip reason lines, highest count first."""
+        items = sorted(self.skip_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+        lines = [f"{reason} ({count})" for reason, count in items[:limit]]
+        extra = len(items) - limit
+        if extra > 0:
+            lines.append(f"…and {extra} more reason(s)")
+        return lines
 
     def add_cs(self, typ: str, value: str, action: str, desc: str, exp: str) -> None:
         key = (typ, value.lower())
@@ -319,8 +361,11 @@ class ConvertResult:
             self.s1_sha1[k] = desc
 
     def add_r7(self, value: str) -> None:
-        if value:
-            self.r7.setdefault(value, None)
+        if not value:
+            return
+        if value.strip().lower() in R7_SKIP_VALUES:
+            return
+        self.r7.setdefault(value, None)
 
 
 def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertResult:
@@ -336,19 +381,19 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
         for ntype, value, desc in iter_indicators(rows):
             if ntype == "sha256":
                 if not SHA256_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid sha256")
                     continue
                 hv = value.lower()
                 result.add_cs("sha256", hv, "prevent", desc, exp)
                 result.add_s1_sha256(hv, desc)
             elif ntype == "sha1":
                 if not SHA1_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid sha1")
                     continue
                 result.add_s1_sha1(value.lower(), desc)
             elif ntype == "md5":
                 if not MD5_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid md5")
                     continue
                 result.add_r7(value.lower())
             elif ntype == "domain":
@@ -359,14 +404,14 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
                         result.add_cs(ip_type, host, "detect", desc, exp)
                         result.add_r7(host)
                     else:
-                        result.skipped += 1
+                        result.skip("empty domain")
                     continue
                 result.add_cs("domain", host, "detect", desc, exp)
                 result.add_r7(host)
             elif ntype in {"ipv4", "ipv6"}:
                 ip = value.split("/")[0].strip()
                 if not is_ip(ip):
-                    result.skipped += 1
+                    result.skip("invalid ip")
                     continue
                 ip_type = "ipv6" if ":" in ip else "ipv4"
                 result.add_cs(ip_type, ip, "detect", desc, exp)
@@ -375,16 +420,62 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
                 url = ensure_url_protocol(value)
                 if url:
                     result.add_r7(url)
+                else:
+                    result.skip("empty url")
+                    continue
                 ip = extract_ip_from_url(value)
                 if ip:
                     ip_type = "ipv6" if ":" in ip else "ipv4"
                     result.add_cs(ip_type, ip, "detect", desc, exp)
             else:
-                result.skipped += 1
+                label = ntype.strip() if ntype.strip() else "(blank type)"
+                result.skip(f"unknown type: {label}")
     return result
 
 
 ALL_TARGETS = ("cs", "s1", "r7")
+
+
+def _stamp_paths(out_dir: Path, stamp: str, wanted: set[str]) -> List[Path]:
+    """Paths that would collide for a given stamp (S1 includes split suffixes)."""
+    paths: List[Path] = []
+    if "cs" in wanted:
+        paths.append(out_dir / f"CS_IOCs_{stamp}.csv")
+    if "r7" in wanted:
+        paths.append(out_dir / f"R7_IOCs_{stamp}.csv")
+    if "s1" in wanted:
+        paths.append(out_dir / f"S1_IOCs_{stamp}.csv")
+        paths.extend(sorted(out_dir.glob(f"S1_IOCs_{stamp}_*.csv")))
+    return paths
+
+
+def stamp_collides(out_dir: Path, stamp: str, targets: Iterable[str]) -> bool:
+    wanted = {t.lower() for t in targets} & set(ALL_TARGETS)
+    return any(p.exists() for p in _stamp_paths(out_dir, stamp, wanted))
+
+
+def allocate_stamp(
+    out_dir: Path,
+    targets: Iterable[str],
+    preferred: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[str, bool]:
+    """Pick a stamp that does not overwrite existing outputs.
+
+    Returns (stamp, bumped) where bumped is True if the preferred date was taken.
+    """
+    wanted = {t.lower() for t in targets} & set(ALL_TARGETS)
+    base = preferred or date.today().isoformat()
+    if not stamp_collides(out_dir, base, wanted):
+        return base, False
+    moment = now or datetime.now()
+    ts = moment.strftime("%Y-%m-%d_%H%M%S")
+    if not stamp_collides(out_dir, ts, wanted):
+        return ts, True
+    n = 2
+    while stamp_collides(out_dir, f"{ts}_{n}", wanted):
+        n += 1
+    return f"{ts}_{n}", True
 
 
 def write_outputs(
@@ -393,27 +484,35 @@ def write_outputs(
     stamp: Optional[str] = None,
     targets: Optional[Iterable[str]] = None,
     s1_scope_path: Optional[str] = None,
-) -> Dict[str, Path]:
-    """Write only the requested vendor files (default: all three)."""
+    avoid_overwrite: bool = True,
+) -> Dict[str, List[Path]]:
+    """Write only the requested vendor files (default: all three).
+
+    Returns a map of target key → list of written paths (S1 may be split).
+    When avoid_overwrite is True (default), an existing same-day stamp is
+    replaced with a timestamped stamp so prior exports are kept.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = stamp or date.today().isoformat()
     wanted = {t.lower() for t in (targets or ALL_TARGETS)} & set(ALL_TARGETS)
     if not wanted:
         raise ValueError("No output format selected.")
+    if stamp is None:
+        stamp, _ = allocate_stamp(out_dir, wanted) if avoid_overwrite else (date.today().isoformat(), False)
+    elif avoid_overwrite and stamp_collides(out_dir, stamp, wanted):
+        stamp, _ = allocate_stamp(out_dir, wanted, preferred=stamp)
     scope_path = (s1_scope_path or "").strip() or S1_SCOPE_PATH
-    all_files = {
-        "cs": out_dir / f"CS_IOCs_{stamp}.csv",
-        "s1": out_dir / f"S1_IOCs_{stamp}.csv",
-        "r7": out_dir / f"R7_IOCs_{stamp}.csv",
-    }
-    files = {k: v for k, v in all_files.items() if k in wanted}
-    if "cs" in files:
-        _write_cs(result, files["cs"])
-    if "s1" in files:
-        _write_s1(result, files["s1"], scope_path)
-    if "r7" in files:
-        _write_r7(result, files["r7"])
-    return files
+    written: Dict[str, List[Path]] = {}
+    if "cs" in wanted:
+        path = out_dir / f"CS_IOCs_{stamp}.csv"
+        _write_cs(result, path)
+        written["cs"] = [path]
+    if "s1" in wanted:
+        written["s1"] = _write_s1(result, out_dir, stamp, scope_path)
+    if "r7" in wanted:
+        path = out_dir / f"R7_IOCs_{stamp}.csv"
+        _write_r7(result, path)
+        written["r7"] = [path]
+    return written
 
 
 def _write_cs(result: ConvertResult, path: Path) -> None:
@@ -423,44 +522,88 @@ def _write_cs(result: ConvertResult, path: Path) -> None:
         w.writerows(result.cs.values())
 
 
-def _write_s1(result: ConvertResult, path: Path, scope_path: str) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=S1_FIELDS)
-        w.writeheader()
-        for sha, desc in result.s1_sha256.items():
-            for os_name in S1_OS:
-                w.writerow(
-                    {
-                        "OS": os_name,
-                        "Description": desc,
-                        "SHA1": "",
-                        "SHA256": sha,
-                        "Scope": S1_SCOPE,
-                        "Scope Path": scope_path,
-                        "User": "",
-                        "Last Update": "",
-                        "Source": S1_SOURCE,
-                    }
-                )
-        for sha, desc in result.s1_sha1.items():
-            for os_name in S1_OS:
-                w.writerow(
-                    {
-                        "OS": os_name,
-                        "Description": desc,
-                        "SHA1": sha,
-                        "SHA256": "",
-                        "Scope": S1_SCOPE,
-                        "Scope Path": scope_path,
-                        "User": "",
-                        "Last Update": "",
-                        "Source": S1_SOURCE,
-                    }
-                )
+def _s1_hash_rows(
+    sha_field: str, sha_value: str, desc: str, scope_path: str
+) -> List[Dict[str, str]]:
+    """Three OS rows for one hash (windows / linux / osx)."""
+    rows: List[Dict[str, str]] = []
+    for os_name in S1_OS:
+        rows.append(
+            {
+                "OS": os_name,
+                "Description": desc,
+                "SHA1": sha_value if sha_field == "SHA1" else "",
+                "SHA256": sha_value if sha_field == "SHA256" else "",
+                "Scope": S1_SCOPE,
+                "Scope Path": scope_path,
+                "User": "",
+                "Last Update": "",
+                "Source": S1_SOURCE,
+            }
+        )
+    return rows
+
+
+def _s1_part_path(out_dir: Path, stamp: str, part: int, total_parts: int) -> Path:
+    if total_parts <= 1:
+        return out_dir / f"S1_IOCs_{stamp}.csv"
+    return out_dir / f"S1_IOCs_{stamp}_{part}.csv"
+
+
+def _write_s1(
+    result: ConvertResult, out_dir: Path, stamp: str, scope_path: str
+) -> List[Path]:
+    """Write S1 CSV(s), splitting so each file has at most S1_MAX_DATA_ROWS data rows.
+
+    A single hash always stays together (its 3 OS rows are never split across files).
+    999 data rows is allowed; the next hash starts a new file.
+    """
+    groups: List[List[Dict[str, str]]] = []
+    for sha, desc in result.s1_sha256.items():
+        groups.append(_s1_hash_rows("SHA256", sha, desc, scope_path))
+    for sha, desc in result.s1_sha1.items():
+        groups.append(_s1_hash_rows("SHA1", sha, desc, scope_path))
+
+    rows_per_hash = len(S1_OS)
+    if rows_per_hash > S1_MAX_DATA_ROWS:
+        raise ValueError(
+            f"S1_MAX_DATA_ROWS ({S1_MAX_DATA_ROWS}) is smaller than OS row group ({rows_per_hash})"
+        )
+
+    if not groups:
+        path = _s1_part_path(out_dir, stamp, 1, 1)
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            csv.DictWriter(fh, fieldnames=S1_FIELDS).writeheader()
+        return [path]
+
+    # Pack hash groups into parts without exceeding the row cap
+    parts: List[List[Dict[str, str]]] = [[]]
+    counts = [0]
+    for group in groups:
+        need = len(group)
+        if counts[-1] and counts[-1] + need > S1_MAX_DATA_ROWS:
+            parts.append([])
+            counts.append(0)
+        parts[-1].extend(group)
+        counts[-1] += need
+
+    paths: List[Path] = []
+    total = len(parts)
+    for i, rows in enumerate(parts, start=1):
+        path = _s1_part_path(out_dir, stamp, i, total)
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=S1_FIELDS)
+            w.writeheader()
+            w.writerows(rows)
+        paths.append(path)
+    return paths
 
 
 def _write_r7(result: ConvertResult, path: Path) -> None:
+    """Values only — no header row (Rapid7 InsightIDR *All* tab paste)."""
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh)
         for val in result.r7.keys():
+            if str(val).strip().lower() in R7_SKIP_VALUES:
+                continue
             w.writerow([val])

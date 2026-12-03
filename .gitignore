@@ -4,3 +4,4 @@ dist/
 __pycache__/
 *.pyc
 *_IOCs_*.csv
+ioc_converter_settings.json

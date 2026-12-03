@@ -16,9 +16,21 @@ from converter import (
     S1_SCOPE_PATH,
     SUPPORTED_SUFFIXES,
     allocate_stamp,
+    collect_titan_paths,
     convert_files,
     write_outputs,
 )
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    HAS_DND = True
+except ImportError:  # optional — app still works with Add files / Add folder
+    DND_FILES = None  # type: ignore[assignment]
+    TkinterDnD = None  # type: ignore[assignment]
+    HAS_DND = False
+
+_TkBase = TkinterDnD.Tk if HAS_DND else tk.Tk
 
 # Neutral slate / indigo palette
 BG = "#0f1115"
@@ -108,7 +120,7 @@ class VendorToggle(tk.Frame):
         self.name.configure(fg=WHITE if on else DIM)
 
 
-class App(tk.Tk):
+class App(_TkBase):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
@@ -124,6 +136,7 @@ class App(tk.Tk):
         self._load_settings()
         self._build()
         self._on_selection_change()
+        self._enable_drag_drop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------- settings ----------
@@ -200,7 +213,7 @@ class App(tk.Tk):
         self._scope_anchor = tk.Frame(body, bg=BG, height=0)
         self._scope_anchor.pack(fill="x")
 
-        # Step 2 — input files
+        # Step 2 — input files (buttons + drag-and-drop onto the list)
         self._section(body, "2", "TITAN files", top=12)
         actions = tk.Frame(body, bg=BG)
         actions.pack(fill="x", pady=(0, 8))
@@ -211,9 +224,9 @@ class App(tk.Tk):
         self.status = tk.Label(actions, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
         self.status.pack(side="right")
 
-        list_wrap = tk.Frame(body, bg=CARD_LINE, padx=1, pady=1)
-        list_wrap.pack(fill="both", expand=True)
-        inner = tk.Frame(list_wrap, bg=CARD)
+        self.list_wrap = tk.Frame(body, bg=CARD_LINE, padx=1, pady=1)
+        self.list_wrap.pack(fill="both", expand=True)
+        inner = tk.Frame(self.list_wrap, bg=CARD)
         inner.pack(fill="both", expand=True)
         self.listbox = tk.Listbox(
             inner, bg=CARD, fg=WHITE, selectbackground=ACCENT_SOFT, selectforeground=WHITE,
@@ -224,6 +237,7 @@ class App(tk.Tk):
         self.listbox.configure(yscrollcommand=sb.set)
         self.listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
         sb.pack(side="right", fill="y")
+        self._list_inner = inner
 
         # Step 3 — output folder + generate
         self._section(body, "3", "Output", top=12)
@@ -254,7 +268,11 @@ class App(tk.Tk):
         )
         self.log.pack(fill="x")
         self._log(f"Output folder: {self.out_dir_var.get()}")
-        self._log("Pick the output formats, add TITAN CSV / XLSX / XLSB files, then Generate.")
+        if HAS_DND:
+            self._log("Drop TITAN CSV / XLSX / XLSB files (or folders) onto the list, or use Add files / Add folder.")
+        else:
+            self._log("Pick the output formats, add TITAN CSV / XLSX / XLSB files, then Generate.")
+            self._log("(Install tkinterdnd2 to enable drag-and-drop.)")
         self._refresh()
 
     def _section(self, parent, num: str, title: str, top: int = 0) -> None:
@@ -299,11 +317,45 @@ class App(tk.Tk):
         for p in self.files:
             self.listbox.insert("end", f"  {p.name}")
         n = len(self.files)
-        self.status.configure(text=f"{n} file{'s' if n != 1 else ''} selected" if n else "No files yet")
+        if n:
+            self.status.configure(text=f"{n} file{'s' if n != 1 else ''} selected")
+        elif HAS_DND:
+            self.status.configure(text="Drop files here, or Add files / folder")
+        else:
+            self.status.configure(text="No files yet")
 
     def _resolved_out_dir(self) -> Path:
         raw = self.out_dir_var.get().strip() or str(app_dir())
         return Path(raw).expanduser().resolve()
+
+    # ---------- drag and drop ----------
+    def _enable_drag_drop(self) -> None:
+        if not HAS_DND:
+            return
+        for widget in (self, self.list_wrap, self._list_inner, self.listbox):
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", self._on_drop)
+
+    def _parse_drop_paths(self, data: str) -> list[Path]:
+        """Parse Tcl-style drop payloads, including paths with spaces."""
+        if not data:
+            return []
+        try:
+            items = self.tk.splitlist(data)
+        except tk.TclError:
+            items = data.split()
+        return [Path(item) for item in items if item]
+
+    def _on_drop(self, event) -> str:
+        dropped = self._parse_drop_paths(getattr(event, "data", "") or "")
+        titan = collect_titan_paths(dropped)
+        if not titan:
+            self._log("Drop ignored — no CSV / XLSX / XLSB files found.")
+            return event.action if hasattr(event, "action") else "copy"
+        if titan[0].parent.is_dir():
+            self._last_input_dir = str(titan[0].parent)
+        self._add(titan)
+        return event.action if hasattr(event, "action") else "copy"
 
     # ---------- file list ----------
     def add_files(self) -> None:
@@ -327,14 +379,11 @@ class App(tk.Tk):
             return
         root = Path(folder)
         self._last_input_dir = str(root)
-        found = [
-            p for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES
-        ]
+        found = collect_titan_paths([root])
         if not found:
             messagebox.showinfo(APP_TITLE, "No CSV / XLSX / XLSB files in that folder.")
             return
-        self._add(sorted(found))
+        self._add(found)
 
     def _add(self, paths: list[Path]) -> None:
         existing = {p.resolve() for p in self.files}

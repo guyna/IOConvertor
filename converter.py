@@ -51,6 +51,31 @@ IPV4_RE = re.compile(
 SUPPORTED_SUFFIXES = {".csv", ".xlsx", ".xlsb"}
 
 
+def collect_titan_paths(paths: List[Path]) -> List[Path]:
+    """Expand folders; keep only supported TITAN file types (csv / xlsx / xlsb)."""
+    found: List[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        try:
+            p = raw.expanduser().resolve()
+        except OSError:
+            continue
+        if p in seen:
+            continue
+        if p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if not child.is_file() or child.suffix.lower() not in SUPPORTED_SUFFIXES:
+                    continue
+                rp = child.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(rp)
+        elif p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES:
+            seen.add(p)
+            found.append(p)
+    return found
+
+
 def add_months(d: date, months: int = 3) -> date:
     month = d.month - 1 + months
     year = d.year + month // 12

@@ -32,7 +32,7 @@ if errorlevel 1 (
 
 echo.
 echo Building TitanIOCConverter_Generic.exe ...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name TitanIOCConverter_Generic --hidden-import openpyxl --hidden-import pyxlsb --hidden-import converter app.py
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name TitanIOCConverter_Generic --hidden-import openpyxl --hidden-import pyxlsb --hidden-import converter --hidden-import tkinterdnd2 --collect-all tkinterdnd2 app.py
 
 if not exist "dist\TitanIOCConverter_Generic.exe" (
   echo Build failed. See the log above.
@@ -44,7 +44,7 @@ echo.
 echo OK. EXE is here:
 echo   %cd%\dist\TitanIOCConverter_Generic.exe
 echo.
-echo Copy TitanIOCConverter_Generic.exe to a shared folder. Generated import
-echo files are written next to the EXE.
+echo Copy TitanIOCConverter_Generic.exe to a shared folder. Use Browse in the
+echo app to pick where generated import files are written.
 echo.
 pause

@@ -36,7 +36,10 @@ S1_OS = ("windows", "linux", "osx")
 S1_SCOPE = "site"
 S1_SCOPE_PATH = "Global"  # default; overridable from the UI
 S1_SOURCE = "user"
+S1_MAX_DATA_ROWS = 999  # S1 import limit; next row starts a new file
 CS_PLATFORMS = "windows,mac,linux"
+# Junk labels sometimes present in TITAN / Excel exports — never write to R7
+R7_SKIP_VALUES = frozenset({"indicators", "indicator", "value", "values", "ioc", "iocs"})
 
 SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 SHA1_RE = re.compile(r"^[a-fA-F0-9]{40}$")
@@ -319,8 +322,11 @@ class ConvertResult:
             self.s1_sha1[k] = desc
 
     def add_r7(self, value: str) -> None:
-        if value:
-            self.r7.setdefault(value, None)
+        if not value:
+            return
+        if value.strip().lower() in R7_SKIP_VALUES:
+            return
+        self.r7.setdefault(value, None)
 
 
 def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertResult:
@@ -393,27 +399,29 @@ def write_outputs(
     stamp: Optional[str] = None,
     targets: Optional[Iterable[str]] = None,
     s1_scope_path: Optional[str] = None,
-) -> Dict[str, Path]:
-    """Write only the requested vendor files (default: all three)."""
+) -> Dict[str, List[Path]]:
+    """Write only the requested vendor files (default: all three).
+
+    Returns a map of target key → list of written paths (S1 may be split).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = stamp or date.today().isoformat()
     wanted = {t.lower() for t in (targets or ALL_TARGETS)} & set(ALL_TARGETS)
     if not wanted:
         raise ValueError("No output format selected.")
     scope_path = (s1_scope_path or "").strip() or S1_SCOPE_PATH
-    all_files = {
-        "cs": out_dir / f"CS_IOCs_{stamp}.csv",
-        "s1": out_dir / f"S1_IOCs_{stamp}.csv",
-        "r7": out_dir / f"R7_IOCs_{stamp}.csv",
-    }
-    files = {k: v for k, v in all_files.items() if k in wanted}
-    if "cs" in files:
-        _write_cs(result, files["cs"])
-    if "s1" in files:
-        _write_s1(result, files["s1"], scope_path)
-    if "r7" in files:
-        _write_r7(result, files["r7"])
-    return files
+    written: Dict[str, List[Path]] = {}
+    if "cs" in wanted:
+        path = out_dir / f"CS_IOCs_{stamp}.csv"
+        _write_cs(result, path)
+        written["cs"] = [path]
+    if "s1" in wanted:
+        written["s1"] = _write_s1(result, out_dir, stamp, scope_path)
+    if "r7" in wanted:
+        path = out_dir / f"R7_IOCs_{stamp}.csv"
+        _write_r7(result, path)
+        written["r7"] = [path]
+    return written
 
 
 def _write_cs(result: ConvertResult, path: Path) -> None:
@@ -423,44 +431,88 @@ def _write_cs(result: ConvertResult, path: Path) -> None:
         w.writerows(result.cs.values())
 
 
-def _write_s1(result: ConvertResult, path: Path, scope_path: str) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=S1_FIELDS)
-        w.writeheader()
-        for sha, desc in result.s1_sha256.items():
-            for os_name in S1_OS:
-                w.writerow(
-                    {
-                        "OS": os_name,
-                        "Description": desc,
-                        "SHA1": "",
-                        "SHA256": sha,
-                        "Scope": S1_SCOPE,
-                        "Scope Path": scope_path,
-                        "User": "",
-                        "Last Update": "",
-                        "Source": S1_SOURCE,
-                    }
-                )
-        for sha, desc in result.s1_sha1.items():
-            for os_name in S1_OS:
-                w.writerow(
-                    {
-                        "OS": os_name,
-                        "Description": desc,
-                        "SHA1": sha,
-                        "SHA256": "",
-                        "Scope": S1_SCOPE,
-                        "Scope Path": scope_path,
-                        "User": "",
-                        "Last Update": "",
-                        "Source": S1_SOURCE,
-                    }
-                )
+def _s1_hash_rows(
+    sha_field: str, sha_value: str, desc: str, scope_path: str
+) -> List[Dict[str, str]]:
+    """Three OS rows for one hash (windows / linux / osx)."""
+    rows: List[Dict[str, str]] = []
+    for os_name in S1_OS:
+        rows.append(
+            {
+                "OS": os_name,
+                "Description": desc,
+                "SHA1": sha_value if sha_field == "SHA1" else "",
+                "SHA256": sha_value if sha_field == "SHA256" else "",
+                "Scope": S1_SCOPE,
+                "Scope Path": scope_path,
+                "User": "",
+                "Last Update": "",
+                "Source": S1_SOURCE,
+            }
+        )
+    return rows
+
+
+def _s1_part_path(out_dir: Path, stamp: str, part: int, total_parts: int) -> Path:
+    if total_parts <= 1:
+        return out_dir / f"S1_IOCs_{stamp}.csv"
+    return out_dir / f"S1_IOCs_{stamp}_{part}.csv"
+
+
+def _write_s1(
+    result: ConvertResult, out_dir: Path, stamp: str, scope_path: str
+) -> List[Path]:
+    """Write S1 CSV(s), splitting so each file has at most S1_MAX_DATA_ROWS data rows.
+
+    A single hash always stays together (its 3 OS rows are never split across files).
+    999 data rows is allowed; the next hash starts a new file.
+    """
+    groups: List[List[Dict[str, str]]] = []
+    for sha, desc in result.s1_sha256.items():
+        groups.append(_s1_hash_rows("SHA256", sha, desc, scope_path))
+    for sha, desc in result.s1_sha1.items():
+        groups.append(_s1_hash_rows("SHA1", sha, desc, scope_path))
+
+    rows_per_hash = len(S1_OS)
+    if rows_per_hash > S1_MAX_DATA_ROWS:
+        raise ValueError(
+            f"S1_MAX_DATA_ROWS ({S1_MAX_DATA_ROWS}) is smaller than OS row group ({rows_per_hash})"
+        )
+
+    if not groups:
+        path = _s1_part_path(out_dir, stamp, 1, 1)
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            csv.DictWriter(fh, fieldnames=S1_FIELDS).writeheader()
+        return [path]
+
+    # Pack hash groups into parts without exceeding the row cap
+    parts: List[List[Dict[str, str]]] = [[]]
+    counts = [0]
+    for group in groups:
+        need = len(group)
+        if counts[-1] and counts[-1] + need > S1_MAX_DATA_ROWS:
+            parts.append([])
+            counts.append(0)
+        parts[-1].extend(group)
+        counts[-1] += need
+
+    paths: List[Path] = []
+    total = len(parts)
+    for i, rows in enumerate(parts, start=1):
+        path = _s1_part_path(out_dir, stamp, i, total)
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=S1_FIELDS)
+            w.writeheader()
+            w.writerows(rows)
+        paths.append(path)
+    return paths
 
 
 def _write_r7(result: ConvertResult, path: Path) -> None:
+    """Values only — no header row (Rapid7 InsightIDR *All* tab paste)."""
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh)
         for val in result.r7.keys():
+            if str(val).strip().lower() in R7_SKIP_VALUES:
+                continue
             w.writerow([val])

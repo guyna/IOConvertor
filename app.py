@@ -291,14 +291,18 @@ class App(tk.Tk):
                 lines.append(f"  CS rows: {len(result.cs)}")
             if "s1" in out:
                 n = len(result.s1_sha256) + len(result.s1_sha1)
+                parts = len(out["s1"])
+                part_note = f", {parts} files" if parts > 1 else ""
                 lines.append(
-                    f"  S1 hashes: {len(result.s1_sha256)} SHA256 + {len(result.s1_sha1)} SHA1 ({n * 3} rows)"
+                    f"  S1 hashes: {len(result.s1_sha256)} SHA256 + {len(result.s1_sha1)} SHA1 "
+                    f"({n * 3} rows{part_note})"
                 )
             if "r7" in out:
-                lines.append(f"  R7 indicators: {len(result.r7)}")
+                lines.append(f"  R7 values: {len(result.r7)}")
             lines.append(f"  Skipped rows: {result.skipped}")
-            for key, path in out.items():
-                lines.append(f"  {key.upper()} : {path.name}")
+            for key, paths in out.items():
+                for path in paths:
+                    lines.append(f"  {key.upper()} : {path.name}")
             summary = "\n".join(lines)
             if result.files_fail:
                 summary += "\n  Failed:\n    " + "\n    ".join(result.files_fail)

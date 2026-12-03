@@ -30,10 +30,14 @@ or double-click `run.bat`.
 **In the app**
 
 1. **Output formats** — click the CS / S1 / R7 cards to turn each on or off. When S1 is on, set the **S1 Scope Path** for your site (default `Global`).
-2. **TITAN files** — add CSV / XLSX / XLSB files or a whole folder.
-3. **Generate** — files are written next to the app / EXE.
+2. **TITAN files** — add CSV / XLSX / XLSB files or a folder (subfolders included).
+3. **Output** — choose the destination folder (defaults to the app / EXE directory). **Open** reveals it in the file manager.
+4. **Generate** — writes only the selected vendor files. If today’s filenames already exist, a timestamped stamp is used so nothing is overwritten.
+5. Settings (vendor toggles, S1 scope, folders) are remembered in `ioc_converter_settings.json` next to the app.
 
 > Upload the generated CSVs as-is. Re-saving them in Excel can change values (e.g. `TRUE`, date formats).
+
+Skipped / invalid rows are counted with reasons in the Generate summary (bad hash, unknown type, etc.).
 
 ## Conversion rules
 

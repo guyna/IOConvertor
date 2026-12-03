@@ -289,7 +289,21 @@ class ConvertResult:
         self.files_ok = 0
         self.files_fail: List[str] = []
         self.skipped = 0
+        self.skip_reasons: "OrderedDict[str, int]" = OrderedDict()
         self.warnings: List[str] = []
+
+    def skip(self, reason: str) -> None:
+        self.skipped += 1
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+
+    def skip_summary(self, limit: int = 8) -> List[str]:
+        """Human-readable skip reason lines, highest count first."""
+        items = sorted(self.skip_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+        lines = [f"{reason} ({count})" for reason, count in items[:limit]]
+        extra = len(items) - limit
+        if extra > 0:
+            lines.append(f"…and {extra} more reason(s)")
+        return lines
 
     def add_cs(self, typ: str, value: str, action: str, desc: str, exp: str) -> None:
         key = (typ, value.lower())
@@ -342,19 +356,19 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
         for ntype, value, desc in iter_indicators(rows):
             if ntype == "sha256":
                 if not SHA256_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid sha256")
                     continue
                 hv = value.lower()
                 result.add_cs("sha256", hv, "prevent", desc, exp)
                 result.add_s1_sha256(hv, desc)
             elif ntype == "sha1":
                 if not SHA1_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid sha1")
                     continue
                 result.add_s1_sha1(value.lower(), desc)
             elif ntype == "md5":
                 if not MD5_RE.match(value):
-                    result.skipped += 1
+                    result.skip("invalid md5")
                     continue
                 result.add_r7(value.lower())
             elif ntype == "domain":
@@ -365,14 +379,14 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
                         result.add_cs(ip_type, host, "detect", desc, exp)
                         result.add_r7(host)
                     else:
-                        result.skipped += 1
+                        result.skip("empty domain")
                     continue
                 result.add_cs("domain", host, "detect", desc, exp)
                 result.add_r7(host)
             elif ntype in {"ipv4", "ipv6"}:
                 ip = value.split("/")[0].strip()
                 if not is_ip(ip):
-                    result.skipped += 1
+                    result.skip("invalid ip")
                     continue
                 ip_type = "ipv6" if ":" in ip else "ipv4"
                 result.add_cs(ip_type, ip, "detect", desc, exp)
@@ -381,16 +395,62 @@ def convert_files(paths: List[Path], today: Optional[date] = None) -> ConvertRes
                 url = ensure_url_protocol(value)
                 if url:
                     result.add_r7(url)
+                else:
+                    result.skip("empty url")
+                    continue
                 ip = extract_ip_from_url(value)
                 if ip:
                     ip_type = "ipv6" if ":" in ip else "ipv4"
                     result.add_cs(ip_type, ip, "detect", desc, exp)
             else:
-                result.skipped += 1
+                label = ntype.strip() if ntype.strip() else "(blank type)"
+                result.skip(f"unknown type: {label}")
     return result
 
 
 ALL_TARGETS = ("cs", "s1", "r7")
+
+
+def _stamp_paths(out_dir: Path, stamp: str, wanted: set[str]) -> List[Path]:
+    """Paths that would collide for a given stamp (S1 includes split suffixes)."""
+    paths: List[Path] = []
+    if "cs" in wanted:
+        paths.append(out_dir / f"CS_IOCs_{stamp}.csv")
+    if "r7" in wanted:
+        paths.append(out_dir / f"R7_IOCs_{stamp}.csv")
+    if "s1" in wanted:
+        paths.append(out_dir / f"S1_IOCs_{stamp}.csv")
+        paths.extend(sorted(out_dir.glob(f"S1_IOCs_{stamp}_*.csv")))
+    return paths
+
+
+def stamp_collides(out_dir: Path, stamp: str, targets: Iterable[str]) -> bool:
+    wanted = {t.lower() for t in targets} & set(ALL_TARGETS)
+    return any(p.exists() for p in _stamp_paths(out_dir, stamp, wanted))
+
+
+def allocate_stamp(
+    out_dir: Path,
+    targets: Iterable[str],
+    preferred: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[str, bool]:
+    """Pick a stamp that does not overwrite existing outputs.
+
+    Returns (stamp, bumped) where bumped is True if the preferred date was taken.
+    """
+    wanted = {t.lower() for t in targets} & set(ALL_TARGETS)
+    base = preferred or date.today().isoformat()
+    if not stamp_collides(out_dir, base, wanted):
+        return base, False
+    moment = now or datetime.now()
+    ts = moment.strftime("%Y-%m-%d_%H%M%S")
+    if not stamp_collides(out_dir, ts, wanted):
+        return ts, True
+    n = 2
+    while stamp_collides(out_dir, f"{ts}_{n}", wanted):
+        n += 1
+    return f"{ts}_{n}", True
 
 
 def write_outputs(
@@ -399,16 +459,22 @@ def write_outputs(
     stamp: Optional[str] = None,
     targets: Optional[Iterable[str]] = None,
     s1_scope_path: Optional[str] = None,
+    avoid_overwrite: bool = True,
 ) -> Dict[str, List[Path]]:
     """Write only the requested vendor files (default: all three).
 
     Returns a map of target key → list of written paths (S1 may be split).
+    When avoid_overwrite is True (default), an existing same-day stamp is
+    replaced with a timestamped stamp so prior exports are kept.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = stamp or date.today().isoformat()
     wanted = {t.lower() for t in (targets or ALL_TARGETS)} & set(ALL_TARGETS)
     if not wanted:
         raise ValueError("No output format selected.")
+    if stamp is None:
+        stamp, _ = allocate_stamp(out_dir, wanted) if avoid_overwrite else (date.today().isoformat(), False)
+    elif avoid_overwrite and stamp_collides(out_dir, stamp, wanted):
+        stamp, _ = allocate_stamp(out_dir, wanted, preferred=stamp)
     scope_path = (s1_scope_path or "").strip() or S1_SCOPE_PATH
     written: Dict[str, List[Path]] = {}
     if "cs" in wanted:

@@ -3,13 +3,22 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from converter import S1_SCOPE_PATH, SUPPORTED_SUFFIXES, convert_files, write_outputs
+from converter import (
+    S1_SCOPE_PATH,
+    SUPPORTED_SUFFIXES,
+    allocate_stamp,
+    convert_files,
+    write_outputs,
+)
 
 # Neutral slate / indigo palette
 BG = "#0f1115"
@@ -27,6 +36,7 @@ S1_GREEN = "#3ad07a"
 R7_ORANGE = "#f7b13d"
 
 APP_TITLE = "TITAN IOC Converter"
+SETTINGS_NAME = "ioc_converter_settings.json"
 
 VENDORS = [
     # key, short, full name, color
@@ -40,6 +50,22 @@ def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def settings_path() -> Path:
+    return app_dir() / SETTINGS_NAME
+
+
+def open_in_file_manager(path: Path) -> None:
+    path = path.resolve()
+    if not path.exists():
+        path.mkdir(parents=True, exist_ok=True)
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
 
 
 class VendorToggle(tk.Frame):
@@ -86,15 +112,58 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("900x720")
-        self.minsize(800, 640)
+        self.geometry("920x780")
+        self.minsize(820, 680)
         self.configure(bg=BG)
         self.files: list[Path] = []
         self._busy = False
+        self._last_input_dir = str(Path.home())
         self.selected = {key: tk.BooleanVar(value=True) for key, *_ in VENDORS}
         self.scope_var = tk.StringVar(value=S1_SCOPE_PATH)
+        self.out_dir_var = tk.StringVar(value=str(app_dir()))
+        self._load_settings()
         self._build()
         self._on_selection_change()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------- settings ----------
+    def _load_settings(self) -> None:
+        path = settings_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        vendors = data.get("vendors") or {}
+        for key, *_ in VENDORS:
+            if key in vendors:
+                self.selected[key].set(bool(vendors[key]))
+        scope = (data.get("s1_scope_path") or "").strip()
+        if scope:
+            self.scope_var.set(scope)
+        out = (data.get("output_dir") or "").strip()
+        if out:
+            self.out_dir_var.set(out)
+        last_in = (data.get("last_input_dir") or "").strip()
+        if last_in:
+            self._last_input_dir = last_in
+
+    def _save_settings(self) -> None:
+        data = {
+            "vendors": {key: self.selected[key].get() for key, *_ in VENDORS},
+            "s1_scope_path": self.scope_var.get().strip() or S1_SCOPE_PATH,
+            "output_dir": self.out_dir_var.get().strip() or str(app_dir()),
+            "last_input_dir": self._last_input_dir,
+        }
+        try:
+            settings_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._log(f"Could not save settings: {exc}")
+
+    def _on_close(self) -> None:
+        self._save_settings()
+        self.destroy()
 
     # ---------- layout ----------
     def _build(self) -> None:
@@ -156,13 +225,26 @@ class App(tk.Tk):
         self.listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
         sb.pack(side="right", fill="y")
 
-        # Step 3 — generate
+        # Step 3 — output folder + generate
+        self._section(body, "3", "Output", top=12)
+        out_row = tk.Frame(body, bg=BG)
+        out_row.pack(fill="x", pady=(0, 8))
+        tk.Label(out_row, text="Folder", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 10))
+        out_wrap = tk.Frame(out_row, bg=CARD_LINE, padx=1, pady=1)
+        out_wrap.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Entry(
+            out_wrap, textvariable=self.out_dir_var, bg=CARD, fg=WHITE, insertbackground=ACCENT,
+            relief="flat", font=("Segoe UI", 10), highlightthickness=0,
+        ).pack(fill="x", ipady=5, padx=6)
+        self._btn(out_row, "Browse…", self.choose_out_dir).pack(side="left", padx=(0, 8))
+        self._btn(out_row, "Open", self.open_out_dir).pack(side="left")
+
         self.gen_btn = tk.Button(
             body, text="Generate", command=self.generate,
             bg=ACCENT, fg=BG, activebackground=ACCENT_HOVER, activeforeground=BG,
             disabledforeground=DIM, font=("Segoe UI", 12, "bold"), relief="flat", cursor="hand2", pady=10,
         )
-        self.gen_btn.pack(fill="x", pady=(12, 0))
+        self.gen_btn.pack(fill="x", pady=(4, 0))
 
         log_wrap = tk.Frame(body, bg=CARD_LINE, padx=1, pady=1)
         log_wrap.pack(fill="x", pady=(12, 0))
@@ -171,7 +253,7 @@ class App(tk.Tk):
             relief="flat", font=("Consolas", 9), wrap="word", highlightthickness=0, padx=10, pady=8,
         )
         self.log.pack(fill="x")
-        self._log(f"Output folder: {app_dir()}")
+        self._log(f"Output folder: {self.out_dir_var.get()}")
         self._log("Pick the output formats, add TITAN CSV / XLSX / XLSB files, then Generate.")
         self._refresh()
 
@@ -219,10 +301,15 @@ class App(tk.Tk):
         n = len(self.files)
         self.status.configure(text=f"{n} file{'s' if n != 1 else ''} selected" if n else "No files yet")
 
+    def _resolved_out_dir(self) -> Path:
+        raw = self.out_dir_var.get().strip() or str(app_dir())
+        return Path(raw).expanduser().resolve()
+
     # ---------- file list ----------
     def add_files(self) -> None:
         paths = filedialog.askopenfilenames(
             title="Select TITAN files",
+            initialdir=self._last_input_dir,
             filetypes=[
                 ("TITAN exports", "*.csv *.xlsx *.xlsb"),
                 ("CSV", "*.csv"),
@@ -230,17 +317,24 @@ class App(tk.Tk):
                 ("All files", "*.*"),
             ],
         )
+        if paths:
+            self._last_input_dir = str(Path(paths[0]).parent)
         self._add([Path(p) for p in paths])
 
     def add_folder(self) -> None:
-        folder = filedialog.askdirectory(title="Select folder with TITAN files")
+        folder = filedialog.askdirectory(title="Select folder with TITAN files", initialdir=self._last_input_dir)
         if not folder:
             return
-        found = [p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES]
+        root = Path(folder)
+        self._last_input_dir = str(root)
+        found = [
+            p for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES
+        ]
         if not found:
             messagebox.showinfo(APP_TITLE, "No CSV / XLSX / XLSB files in that folder.")
             return
-        self._add(found)
+        self._add(sorted(found))
 
     def _add(self, paths: list[Path]) -> None:
         existing = {p.resolve() for p in self.files}
@@ -265,6 +359,23 @@ class App(tk.Tk):
         self.files.clear()
         self._refresh()
 
+    def choose_out_dir(self) -> None:
+        folder = filedialog.askdirectory(
+            title="Select output folder",
+            initialdir=self.out_dir_var.get() or str(app_dir()),
+        )
+        if not folder:
+            return
+        self.out_dir_var.set(folder)
+        self._log(f"Output folder: {folder}")
+        self._save_settings()
+
+    def open_out_dir(self) -> None:
+        try:
+            open_in_file_manager(self._resolved_out_dir())
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Could not open folder:\n{exc}")
+
     # ---------- conversion ----------
     def generate(self) -> None:
         if self._busy:
@@ -276,17 +387,36 @@ class App(tk.Tk):
         if not self.files:
             messagebox.showwarning(APP_TITLE, "Add at least one TITAN file.")
             return
+        try:
+            out_dir = self._resolved_out_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Cannot use output folder:\n{exc}")
+            return
         self._busy = True
         self.gen_btn.configure(state="disabled", text="Generating…")
         self._log("Converting...")
         scope = self.scope_var.get()
-        threading.Thread(target=self._run_convert, args=(targets, scope), daemon=True).start()
+        self._save_settings()
+        threading.Thread(
+            target=self._run_convert, args=(targets, scope, out_dir), daemon=True
+        ).start()
 
-    def _run_convert(self, targets: list[str], scope: str) -> None:
+    def _run_convert(self, targets: list[str], scope: str, out_dir: Path) -> None:
         try:
             result = convert_files(list(self.files))
-            out = write_outputs(result, app_dir(), targets=targets, s1_scope_path=scope)
+            stamp, bumped = allocate_stamp(out_dir, targets)
+            out = write_outputs(
+                result,
+                out_dir,
+                stamp=stamp,
+                targets=targets,
+                s1_scope_path=scope,
+                avoid_overwrite=False,  # stamp already unique
+            )
             lines = ["Done.", f"  Files read: {result.files_ok}"]
+            if bumped:
+                lines.append(f"  Stamp adjusted to avoid overwrite: {stamp}")
             if "cs" in out:
                 lines.append(f"  CS rows: {len(result.cs)}")
             if "s1" in out:
@@ -300,6 +430,9 @@ class App(tk.Tk):
             if "r7" in out:
                 lines.append(f"  R7 values: {len(result.r7)}")
             lines.append(f"  Skipped rows: {result.skipped}")
+            for reason_line in result.skip_summary():
+                lines.append(f"    · {reason_line}")
+            lines.append(f"  Output folder: {out_dir}")
             for key, paths in out.items():
                 for path in paths:
                     lines.append(f"  {key.upper()} : {path.name}")
